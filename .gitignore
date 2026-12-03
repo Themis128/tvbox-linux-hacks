@@ -1,0 +1,10 @@
+# firmware dumps & binaries — never publish
+*.bin
+*.img
+*.ko
+*.dtb
+*.gz
+*.zip
+*.pem
+*.pk8
+*.exe

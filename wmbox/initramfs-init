@@ -1,0 +1,51 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+sleep 3
+
+DBG=/dev/sda1
+mkdir -p /dbg
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -b /dev/sda1 ] && break
+    [ -b /dev/sdb1 ] && DBG=/dev/sdb1 && break
+    sleep 1
+done
+
+mount -t vfat $DBG /dbg 2>/dev/null
+{
+  echo '=== WMBOX DEBUG ==='
+  date
+  echo '--- partitions ---'
+  cat /proc/partitions
+  echo '--- block devs ---'
+  ls -la /dev/sd* /dev/mmc* 2>/dev/null
+  echo '--- usb ---'
+  ls /sys/bus/usb/devices/ 2>/dev/null
+  echo '--- dmesg tail ---'
+  dmesg | tail -40
+} > /dbg/DEBUG.txt 2>&1
+sync
+umount /dbg 2>/dev/null
+
+ROOTDEV=''
+for dev in /dev/sda2 /dev/sda1 /dev/sdb2 /dev/sdb1 /dev/sdc1; do
+    [ -b $dev ] || continue
+    mount -t ext4 -o ro $dev /newroot 2>/dev/null || mount -t vfat -o ro $dev /newroot 2>/dev/null || continue
+    if grep -q wmbox /newroot/etc/hostname 2>/dev/null; then
+        ROOTDEV=$dev
+        break
+    fi
+    umount /newroot 2>/dev/null
+done
+if [ -z "$ROOTDEV" ]; then
+    echo 'NO ROOTFS - shell'
+    exec /bin/sh
+fi
+mount -o remount,rw /newroot 2>/dev/null
+mount --move /dev /newroot/dev
+mount --move /proc /newroot/proc
+mount --move /sys /newroot/sys
+exec switch_root /newroot /sbin/init || exec /bin/sh
