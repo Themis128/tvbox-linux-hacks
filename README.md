@@ -1,79 +1,279 @@
 # tvbox-linux-hacks
 
-Unlocking and running Debian Linux on two locked Android TV boxes — a
-WonderMedia `wmid` box (Android 4.2.1) and a Cosmote TV Box V2 (Skyworth
-HY4415, Amlogic S905X4, Android TV 10).
+Unlocking and running Debian Linux on two locked Android TV boxes.
 
-Goal: repurpose them as low-power always-on Linux helpers (offload
-featherweight services from a Pi 5).
+```
+        ┌─────────────────┐            ┌──────────────────┐
+        │  WonderMedia    │            │   Cosmote TV     │
+        │  "TV_BOX" wmid  │            │   Box V2 HY4415  │
+        │  Android 4.2.1  │            │   Android TV 10  │
+        └───────┬─────────┘            └────────┬─────────┘
+                │ rooted (suw backdoor)         │ locked (no root)
+                │ full NAND dump                │ wireless paths DEAD
+                ▼                               ▼
+        ┌─────────────────┐            ┌──────────────────┐
+        │  Debian bullseye│            │  Debian image    │
+        │  armhf on USB   │            │  ready on stick  │
+        └─────────────────┘            └──────────────────┘
+                │                               │
+                └──────── UART console ─────────┘
+                        (shared unlock path)
+```
 
-## Status
+Goal: repurpose the boxes as low-power, always-on Linux helpers to
+offload featherweight services (DNS/cron/bot endpoints/health checks)
+from a Pi 5.
 
-| Box | SoC | Root | Debian | Path |
-|-----|-----|------|--------|------|
-| WonderMedia `wmid` | dual Cortex-A9, 1 GB | `suw` backdoor (debug.su.force) | built, flashed to mtd6 — boot loop pending UART fix | root + full flash dump done |
-| Cosmote HY4415 | Amlogic S905X4, 2 GB | none (production build) | image ready on stick | needs UART or male-male USB cable |
+---
 
-## wmbox/ — WonderMedia → Debian armhf
+## 1. The hardware
 
-Complete walkthrough of a near-working Debian port:
+```
+┌──────────────────────────┬──────────────────────────┬──────────────────────────┐
+│                          │  WonderMedia "TV_BOX"    │  Cosmote TV Box V2       │
+├──────────────────────────┼──────────────────────────┼──────────────────────────┤
+│ Board                    │  wmid (Eken_TV)          │  Skyworth HY4415-DT-G    │
+│ SoC                      │  WonderMedia WMT         │  Amlogic S905X4 (SC2)    │
+│ CPU                      │  2× Cortex-A9 ~1.5GHz    │  4× Cortex-A55 @2GHz     │
+│ Arch                     │  armv7l (32-bit)         │  aarch64 (64-bit)        │
+│ RAM                      │  1 GB (886M visible)     │  2 GB                    │
+│ Flash                    │  ~4-8GB SPI-NAND (MTD)   │  16 GB eMMC              │
+│ OS                       │  Android 4.2.1 test-keys │  Android TV 10 release   │
+│ Kernel                   │  3.4.5 (Dec 2013)        │  4.9.180                 │
+│ Net                      │  Ethernet (cdc_ether)    │  Ethernet + WiFi         │
+│ adb                      │  open :5555, no auth     │  "Wireless debugging"    │
+│                          │                          │  toggle → :5555 + RSA    │
+│ Root                     │  suw backdoor            │  none                    │
+│ Signature checks         │  NONE                    │  releasekey everywhere   │
+│ SD slot                  │  yes (SD0 enabled)       │  none                    │
+└──────────────────────────┴──────────────────────────┴──────────────────────────┘
+```
 
-- **Root**: built-in `suw` backdoor — `setprop debug.su.force 1` then `suw`
-  (survives as `su: su successfully`, re-arm after reboot).
-- **Full MTD dump** via `dd` over root adb — u-boot env is *plaintext*.
-- **u-boot env decoded**: `nandrw boot` loads a standard `ANDROID!` bootimg
-  from mtd5/mtd6, `bootm` — **no signature checks anywhere**.
-- **Debian armhf rootfs** via `debootstrap` (bullseye + sysvinit — kernel is
-  3.4.5, no systemd) + busybox-static initramfs that mounts a USB-stick ext4
-  partition and `switch_root`s into Debian.
-- Flash to mtd6 (recovery partition) keeps Android on mtd5 intact —
-  in theory. Currently the box loops into mtd6 because
-  `boot-method=boot-nand-ota-recovery` persisted in env — needs a UART
-  console to fix (see BACKLOG below).
+---
 
-Files: `initramfs-init` (the rescue/rootfs init), `dump.sh`,
-`flash-mtd6.sh`, `uboot-env-mtd1.txt` (decoded env).
+## 2. WonderMedia box — the Debian port
 
-## cosmote/ — Cosmote HY4415 unlock research
+### 2.1 Root access — built-in backdoor
 
-Everything learned fighting Skyworth's locked bootloader, all
-wireless-only paths **verified dead** — documented so nobody retries them:
+The box ships with WonderMedia's property-gated `su` (`/system/xbin/suw`,
+setuid root):
 
-- Recovery trusts only Cosmote `releasekey` — testkey-signed zips rejected.
-- `check_udisk.cfg` `boot_mode=` values: only `general`, `zip update`,
-  `boot flash recovery`, `pc burning` are valid (AUTOSCRIPT/autoscript
-  fall through to general boot).
-- `--usb_burning` param → "no command" — unsupported.
-- `aml_autoscript` (valid mkimage script) → never executes, hooks stripped.
-- Delivery channel works though: `factory_update_param.aml` +
-  `--update_package=/sdcard/x.zip` auto-installs from internal storage —
-  files pushable wirelessly via adb.
-- **Remaining unlock paths (hardware required)**:
-  1. USB-TTL adapter → UART pads → u-boot console + recovery root shell
-     (uid=0 verified on same platform family: kernel 4.9.180, u-boot 2015.01)
-  2. Male-male USB-A cable → `boot_mode="pc burning"` → Amlogic Burning Tool
+```
+adb shell
+setprop debug.su.force 1        # flips the gate
+suw -c /path/to/script.sh       # runs as uid=0
+# "su: su successfully" = root granted
+```
 
-Files: `mkubootscript.py` (pure-Python mkimage `-T script`),
-`patch-fat16-img.py` (raw FAT16 partition editor — Windows can't mount it),
-`probe-box.py` (LAN scanner for the box's :6466 remote port).
+Not persistent across reboot (props are wiped) — re-arm each boot.
+`/sdcard` is a noexec fuse mount: copy scripts to `/data/local/tmp` and
+`chmod +x` before `suw -c`.
 
-## ESP32 as USB-TTL adapter
+### 2.2 Flash layout (MTD)
 
-No dedicated adapter needed — an ESP32 dev board works:
+```
+ MTD part   size    content                      dumped?
+ ─────────────────────────────────────────────────────────
+ mtd0       320K    u-boot-SF (primary loader)    yes
+ mtd1       64K     u-boot env (PLAINTEXT)        yes
+ mtd2       64K     u-boot env (backup copy)      yes
+ mtd3       64K     w-load                        yes
+ mtd4       16M     logo                          —
+ mtd5       16M     boot      (ANDROID! bootimg)  yes
+ mtd6       16M     recovery  (ANDROID! bootimg)  yes ← we flash here
+ mtd7       16M     misc      (BCB flags)         yes
+ mtd8       64M     keydata                       —
+ mtd9       768M    system                        on box
+ mtd10      512M    cache                         on box
+ mtd11      2.7G    data                          too big, skipped
+```
 
-1. Jumper `EN` → `GND` (holds the ESP32 in reset).
-2. Board's USB-serial chip (CH340/CP2102) now talks straight to the
-   `TX0`/`RX0` header pins.
-3. Wire **straight** (labels are from ESP32's view): `TX0`→box `TX`,
-   `RX0`→box `RX`, shared `GND`. Never VCC.
-4. Serial at 115200 8N1.
+Block nodes: `/dev/block/mtdblockN` (not `/dev/mtdblockN`).
+
+### 2.3 The boot chain — decoded from plaintext env
+
+```
+ power on
+     │
+     ▼
+ BootROM (ROM) ──► u-boot-SF (mtd0)
+                        │
+                        │ reads env (mtd1/mtd2) + misc BCB (mtd7)
+                        │
+              bootcmd = run ${boot-method}; run boot-kernel
+                        │
+        ┌───────────────┴────────────────┐
+        ▼                                ▼
+ boot-method=                boot-method=
+ boot-nand-ota-normal         boot-nand-ota-recovery
+        │                                │
+        ▼                                ▼
+ nandrw boot ${boot-NAND_ofs}   nandrw boot ${recov-NAND_ofs}
+ (mtd5 → kernel@0x01000000,     (mtd6 → same addresses)
+        ramdisk@0x02000000)
+        │                                │
+        └───────────────┬────────────────┘
+                        ▼
+              bootm ${load-addr-kernel}
+              bootargs: root=/dev/ram0 rw
+                        initrd=0x02000000,0x<size>
+                        console=ttyS0,115200n8 init=/init
+                        │
+                        ▼
+              kernel 3.4.5 → initramfs → /init
+```
+
+**Key discovery:** `boot-method` is a *persisted* env variable. After
+`adb reboot recovery`, the env copy in mtd1 shows
+`boot-method=boot-nand-ota-recovery` — every subsequent power-on boots
+mtd6 until something sets it back. **No signature checks anywhere in the
+chain.**
+
+### 2.4 The Debian build
+
+```
+  WSL Ubuntu-24.04                    USB stick (16GB)
+ ┌────────────────────┐         ┌────────────────────────┐
+ │ debootstrap        │         │ sdg1: 256MB FAT32      │
+ │  --arch=armhf      │──copy──►│      WMTBOOT           │
+ │  --foreign bullseye│         │ sdg2: 15.5GB ext4      │
+ │  + qemu-arm-static │         │      rootfs (332MB)    │
+ │    second-stage    │         └────────────────────────┘
+ │ + ifupdown openssh │
+ │   busybox-static   │         Debian: sysvinit (no
+ │   sysvinit-core    │         systemd — kernel 3.4),
+ │ + box's .ko mods   │         sshd, dhcp on eth0,
+ │   → /lib/modules   │         root / tvbox
+ └────────────────────┘
+
+ initramfs (newc cpio.gz, ~845KB):
+   /init            — rescue script (this repo: wmbox/initramfs-init)
+   /bin/busybox     — static ARM from busybox-static pkg
+   mounts /dev/sda2 → switch_root → /sbin/init (sysvinit)
+
+ bootimg repack:
+   stock kernel.bin (uImage from mtd5) + our ramdisk
+   → ANDROID! header (same addrs as stock:
+     kernel 0x10008000, ramdisk 0x11000000, page 0x800)
+   → dd to /dev/block/mtdblock6 via suw
+```
+
+### 2.5 Where it stands
+
+The box loops into mtd6 on every power-on (persisted
+`boot-method=boot-nand-ota-recovery`). Screen stays on u-boot's red
+framebuffer text — kernel console is `ttyS0` only, so a running kernel
+is invisible. Untestable state without serial → **UART unlock needed**:
+
+```
+  u-boot console at 115200:
+    => setenv boot-method boot-nand-ota-normal
+    => saveenv
+    => reset
+  → Android boots → adb → reflash instrumented initramfs
+    (init writes DEBUG.txt + dmesg to stick's FAT partition,
+     making boot failures visible without serial)
+```
+
+Wireless paths tried and **confirmed dead**: `wmt_scriptcmd` on USB FAT,
+`wmt_scriptcmd` on SD FAT (root), `FirmwareInstall/` folder structure
+with `autorun.1.wmt`/`autorun.2.wmt`, mmc 0/1/2 device variants.
+This u-boot build appears to lack the removable-media script hook.
+
+---
+
+## 3. Cosmote HY4415 — unlock research (all wireless paths DEAD)
+
+Verified against recovery, u-boot env tricks, and a real
+`aml_image_v2_packer`-built update.img — do not retry:
+
+```
+  path                                  result
+  ─────────────────────────────────────────────────────────────
+  zip update + signed zip               releasekey-only recovery
+  zip update + burn ini/update.img      ignored → zip verify
+  --usb_burning recovery param          "no command" (unsupported)
+  aml_autoscript (valid mkimage img)    never executes — hooks gone
+  boot_mode="autoscript"/"AUTOSCRIPT"   invalid → general boot
+  SD card boot                          NO SD slot on HY4415
+                                        (mmc hosts: emmc + sdio=WiFi)
+```
+
+Valid `check_udisk.cfg` `boot_mode` values (only 4):
+`general` · `zip update` · `boot flash recovery` · `pc burning`
+
+**Useful discovery that works:** wireless payload delivery —
+`factory_update_param.aml` → `--update_package=/sdcard/...` makes
+recovery auto-install a zip from *internal storage*, pushable via adb
+with no USB stick. Signature still gates execution.
+
+### Remaining hardware paths
+
+```
+  A) USB-TTL serial (~€3, or ESP32 bridge — see §4)
+     UART pads → u-boot console + recovery root shell
+     (uid=0 confirmed on same platform family: kernel 4.9.180,
+      u-boot 2015.01) → dd env → permanent USB boot
+     
+  B) male-male USB-A cable (~€2)
+     boot_mode="pc burning" → box appears as WorldCup Device
+     → Amlogic USB Burning Tool → full flash control
+     (zero disassembly)
+```
+
+---
+
+## 4. ESP32 as USB-TTL adapter
+
+No dedicated adapter needed — an ESP32 dev board is a USB-UART bridge:
+
+```
+        PC (WS)                        target box PCB
+   ┌──────────────┐                    ┌──────────────┐
+   │   USB port   │                    │              │
+   └──────┬───────┘                    │   UART pads: │
+          │ USB                       │              │
+   ┌──────▼───────┐                   │   ○ TX ──────┼──┐
+   │  ESP32 dev   │                   │   ○ RX ──────┼──┼──┐
+   │  board       │                   │   ○ GND ─────┼──┼──┼──┐
+   │              │                   │   ○ 3V3 (skip)    │  │  │
+   │  EN ●────────┼── jumper ──┐      └──────────────┘  │  │  │
+   │  GND ●───────┼──◄─────────┘  (holds ESP32 in       │  │  │
+   │              │              reset → passthrough)   │  │  │
+   │  TX0 ●───────┼─────────────────────────────────────┘  │  │
+   │  RX0 ●───────┼────────────────────────────────────────┘  │
+   │  GND ●───────┼───────────────────────────────────────────┘
+   └──────────────┘      (GND may share the EN wire's net)
+```
+
+- `EN`→`GND` holds the ESP32 chip in reset; the onboard USB-serial
+  chip (CH340/CP2102) passes straight through to TX0/RX0.
+- **Straight wiring, NOT crossed** — `TX0`→`TX`, `RX0`→`RX`
+  (labels are from the ESP32's perspective).
+- **Never connect VCC** — box is self-powered.
+- Serial: **115200 8N1**.
 
 Reference: <https://esphome.io/guides/devboard_as_flasher/>
 
-## Backlog / next steps
+---
 
-- UART console on WonderMedia box → `setenv boot-method boot-nand-ota-normal`
-  → Android → adb → reflash instrumented initramfs (writes DEBUG.txt to the
-  stick so boot failures are visible) → Debian.
-- Same adapter → Cosmote u-boot/recovery console → env edit → permanent
-  USB boot of the devmfc Debian image.
+## 5. Repo contents
+
+```
+wmbox/
+  initramfs-init        rescue init: debug dump → find rootfs → switch_root
+  dump.sh               full-MTD dd over root adb
+  flash-mtd6.sh         dd bootimg → /dev/block/mtdblock6
+  uboot-env-mtd1.txt    decoded plaintext u-boot environment
+cosmote/
+  mkubootscript.py      pure-Python mkimage -T script (u-boot script imgs)
+  patch-fat16-img.py    raw FAT16 partition editor (Windows can't mount it)
+  probe-box.py          LAN scanner for the box's :6466 remote port
+```
+
+## Next steps (backlog)
+
+1. UART on WonderMedia → `boot-method=normal` → adb → instrumented
+   initramfs → Debian live on the box.
+2. UART on Cosmote → env edit → permanent USB boot of Debian arm64.
+3. Wire both as low-power satellite services hosts.
