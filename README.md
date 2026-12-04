@@ -265,6 +265,16 @@ wmbox/
   dump.sh               full-MTD dd over root adb
   flash-mtd6.sh         dd bootimg → /dev/block/mtdblock6
   uboot-env-mtd1.txt    decoded plaintext u-boot environment
+  images/
+    uart_wiring_pro.jpg   full wiring diagram: UCC33 pads ↔ ESP32-S3 pins + key
+    tvbox_uart_marked.jpg TV03M board photo, UART header marked
+    esp32_pins_marked.jpg ESP32-S3-DevKitC-1 pins marked (TX/RX/G/RST)
+```
+
+Note: board PCB is `TV03M V2 2014.3.19`; UART console = unpopulated
+4-pin header **UCC33** (right edge, beside NAND), TX/RX silkscreened,
+115200 8N1 @ 3.3V. ESP32 used: ESP32-S3-DevKitC-1 v1.0 — use the
+"UART" USB-C port (native "USB" port does NOT bridge TX/RX).
 cosmote/
   mkubootscript.py      pure-Python mkimage -T script (u-boot script imgs)
   patch-fat16-img.py    raw FAT16 partition editor (Windows can't mount it)
