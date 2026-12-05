@@ -158,27 +158,83 @@ chain.**
    → dd to /dev/block/mtdblock6 via suw
 ```
 
-### 2.5 Where it stands
-
-The box loops into mtd6 on every power-on (persisted
-`boot-method=boot-nand-ota-recovery`). Screen stays on u-boot's red
-framebuffer text — kernel console is `ttyS0` only, so a running kernel
-is invisible. Untestable state without serial → **UART unlock needed**:
+### 2.5 DONE — Debian live on the box (2026-12-05)
 
 ```
-  u-boot console at 115200:
-    => setenv boot-method boot-nand-ota-normal
-    => saveenv
-    => reset
-  → Android boots → adb → reflash instrumented initramfs
-    (init writes DEBUG.txt + dmesg to stick's FAT partition,
-     making boot failures visible without serial)
+  power on → u-boot (mtd6 bootimg) → kernel 3.4.5+ → initramfs
+    → finds /dev/sda2 → switch_root → Debian bullseye userspace
+    → 8192cu.ko loads → wlan0 → wpa_supplicant → COSMOTE1
+    → dhclient 192.168.1.x → sshd
 ```
 
-Wireless paths tried and **confirmed dead**: `wmt_scriptcmd` on USB FAT,
-`wmt_scriptcmd` on SD FAT (root), `FirmwareInstall/` folder structure
-with `autorun.1.wmt`/`autorun.2.wmt`, mmc 0/1/2 device variants.
-This u-boot build appears to lack the removable-media script hook.
+```
+  Linux wmbox 3.4.5+ #1 SMP PREEMPT armv7l
+  ssh tbaltzakis@192.168.1.70   (user+sudo, sshd autostart)
+  15 GB free on rootfs, 840 MB RAM free, internet+DNS working
+```
+
+No serial needed for normal operation — SSH is the access path.
+
+### 2.6 UART console — what actually worked
+
+UCC33 real pinout (**inverted vs. first guess**, verified by silkscreen +
+same-family docs): top→bottom = `GND / TX / RX / 3V3(square pad, skip)`.
+Only GND/TX/RX connect; signals cross at the adapter.
+
+The CP2102N passthrough (EN→GND trick) could NOT decode the box's UART —
+the WM serial drive levels are marginal for the CP210x input threshold
+(loopback self-test passes, box output reads as sparse `00`-heavy noise).
+What works instead: **flash MicroPython on the ESP32-S3 and use its own
+hardware UART** (`UART(1, rx=GPIO1, tx=GPIO2) @ 115200`) — the ESP32 GPIO
+reads the same signal perfectly. Boot log, u-boot banner and the login
+console all decode clean. `mpremote connect COM3 run/exec/cp` is the
+tooling; a background `_thread` reader + ring buffer gives a reliable
+console. Bit-timing histogram of the TX line confirmed exactly 115200
+(~8.6µs bit period ladder 9/17/26/34/43/52 µs).
+
+Caveat: press-fit duponts in the bare UCC33 holes are fine for receiving
+but too noisy for interactive typing (noise floods echo). Solder for a
+real console, or skip serial entirely once SSH is up.
+
+### 2.7 Rootfs provisioning — offline (WSL + usbipd)
+
+The stick round-trips to the workstation: `usbipd attach --wsl` → mount
+in WSL Ubuntu-24.04 as root → edit → `sync && umount`. Fixes applied:
+
+```
+  1. ext4 metadata_csum  — bullseye mke2fs enables it, kernel 3.4
+     rejects ("unsupported optional features (400)"). Fix:
+     e2fsck -fy + tune2fs -O ^metadata_csum
+  2. modules dir name    — kernel uname is 3.4.5+ (plus sign!),
+     modules were installed under 3.4.5-default → modprobe misses
+     everything. Fix: mv dir to '3.4.5+', depmod -b <rootfs> 3.4.5+
+  3. userspace net       — qemu-arm-static chroot: apt install
+     wpasupplicant wireless-tools isc-dhcp-client; wpa_supplicant.conf
+     with the LAN PSK; 8192cu in /etc/modules
+```
+
+### 2.8 Android-kernel legacy gotchas (runtime)
+
+The stock kernel carries Android-isms that bite Debian userspace:
+
+```
+  - CONFIG_ANDROID_PARANOID_NETWORK: only processes in group
+    inet (gid 3003) may create sockets. Symptoms: userland
+    "socket: Permission denied", getent rc=2 while busybox-as-root
+    works. Fix: groupadd -g 3003 inet; add users (incl. _apt!)
+  - apt sandbox drops supplementary groups → _apt still can't
+    resolve. Fix: APT::Sandbox::User "root" in apt.conf.d
+  - no RTC: clock boots ~24y in the past → apt "Release file not
+    valid yet". Fix: date -s once, then ntpsec keeps it sane
+  - no ping/wget/python3 in base debootstrap — install with
+    --no-install-recommends, they are tiny
+```
+
+Drivers: ethernet + USB host + SD host + audio are all built-in (the
+.ko pack only carries what isn't — that's why no net/sound modules).
+WiFi = `8192cu.ko` (RTL8192CU, vermagic `3.4.5+ SMP preempt` matches).
+Module pack also covers USB ethernet dongles (r8152 builtin), 3G modems
+(option/usb_wwan), webcams (gspca), BT.
 
 ---
 
@@ -283,7 +339,9 @@ cosmote/
 
 ## Next steps (backlog)
 
-1. UART on WonderMedia → `boot-method=normal` → adb → instrumented
-   initramfs → Debian live on the box.
-2. UART on Cosmote → env edit → permanent USB boot of Debian arm64.
-3. Wire both as low-power satellite services hosts.
+1. ~~UART on WonderMedia → Debian live~~ **DONE 2026-12-05** — box
+   self-boots into Debian on WiFi, SSH access, no serial needed.
+2. wmbox baseline: ntpsec + tools, static DHCP reservation in the
+   router (MAC e0:b2:f1:4b:be:9a), pick services to host.
+3. UART on Cosmote → env edit → permanent USB boot of Debian arm64.
+4. Wire both as low-power satellite services hosts.
