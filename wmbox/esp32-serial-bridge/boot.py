@@ -1,11 +1,17 @@
 # ESP32-S3 boot.py - WiFi serial bridge (threaded - REPL stays available)
 # UART1 (rx=GPIO1, tx=GPIO2) <-> TCP port 8023
-import network, socket, time, _thread
+# Fix 2026-12-05: close sockets properly - leaked srv caused EADDRINUSE loop
+import _thread
+import socket
+import time
+
+import network
 from machine import UART
 
-SSID = 'COSMOTE1'
-PASS = 'REDACTED-WIFI-PSK'
+SSID = "COSMOTE1"
+PASS = "REDACTED-WIFI-PSK"
 PORT = 8023
+
 
 def wifi_connect(timeout_s=15):
     w = network.WLAN(network.STA_IF)
@@ -19,7 +25,14 @@ def wifi_connect(timeout_s=15):
             time.sleep_ms(250)
     return w.ifconfig()[0]
 
+
 def client_loop(cl, u):
+    # keepalive so a dead peer is eventually detected even when the UART
+    # is idle and no write ever fails
+    try:
+        cl.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        pass
     cl.settimeout(0.05)
     try:
         while True:
@@ -28,8 +41,11 @@ def client_loop(cl, u):
                 if not d:
                     return
                 u.write(d)
-            except OSError:
-                pass
+            except OSError as e:
+                # only swallow read-timeout (EAGAIN/ETIMEDOUT); a real
+                # error (ECONNRESET etc.) means the client is gone
+                if e.errno not in (11, 110):
+                    return
             r = u.read()
             if r:
                 try:
@@ -43,29 +59,54 @@ def client_loop(cl, u):
         except Exception:
             pass
 
+
+def serve_once(u):
+    srv = socket.socket()
+    try:
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", PORT))
+        srv.listen(1)
+        srv.settimeout(2)
+        w = network.WLAN(network.STA_IF)
+        while True:
+            if not w.isconnected():
+                return  # let bridge_thread re-associate and rebind
+            try:
+                cl, addr = srv.accept()
+            except OSError:
+                # accept timeout or transient error - keep serving
+                continue
+            print("serial client connected")
+            client_loop(cl, u)
+            print("serial client disconnected")
+    finally:
+        try:
+            srv.close()
+        except Exception:
+            pass
+
+
 def bridge_thread():
     u = UART(1, 115200, rx=1, tx=2)
     u.init(115200, bits=8, parity=None, stop=1, rx=1, tx=2, timeout=0)
+    fails = 0
     while True:
         try:
-            srv = socket.socket()
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind(('0.0.0.0', PORT))
-            srv.listen(1)
-            srv.settimeout(2)
-            while True:
-                try:
-                    cl, addr = srv.accept()
-                except OSError:
+            w = network.WLAN(network.STA_IF)
+            if not w.isconnected():
+                ip = wifi_connect()
+                if not ip:
+                    time.sleep(5)
                     continue
-                print('serial client connected')
-                client_loop(cl, u)
+            serve_once(u)
         except Exception as e:
-            print('bridge restart:', e)
-            time.sleep(2)
+            fails += 1
+            print("bridge restart:", e)
+            time.sleep(2 * fails if fails < 5 else 10)
+
 
 ip = wifi_connect()
-print('serial-bridge ip:', ip, 'port:', PORT)
+print("serial-bridge ip:", ip, "port:", PORT)
 if ip:
     _thread.start_new_thread(bridge_thread, ())
-print('boot done - REPL available')
+print("boot done - REPL available")
