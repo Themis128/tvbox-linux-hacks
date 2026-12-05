@@ -8,3 +8,6 @@
 *.pem
 *.pk8
 *.exe
+
+# device secrets — never commit real creds
+bridge_secrets.py

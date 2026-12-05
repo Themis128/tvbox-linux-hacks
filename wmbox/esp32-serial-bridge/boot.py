@@ -8,8 +8,14 @@ import time
 import network
 from machine import UART
 
-SSID = "COSMOTE1"
-PASS = "REDACTED-WIFI-PSK"
+# WiFi creds live in bridge_secrets.py on the DEVICE (gitignored — never commit).
+# Copy bridge_secrets.example.py -> bridge_secrets.py, fill in, then:
+#   mpremote cp bridge_secrets.py :
+try:
+    from bridge_secrets import SSID, PASS
+except ImportError:
+    SSID = ""
+    PASS = ""
 PORT = 8023
 
 
