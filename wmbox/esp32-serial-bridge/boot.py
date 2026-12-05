@@ -37,7 +37,9 @@ def client_loop(cl, u):
     # is idle and no write ever fails
     try:
         cl.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-    except OSError:
+    except Exception:
+        # MicroPython builds without SO_KEEPALIVE raise AttributeError, not
+        # OSError - and an uncaught error here kills the whole bridge per client
         pass
     cl.settimeout(0.05)
     try:
